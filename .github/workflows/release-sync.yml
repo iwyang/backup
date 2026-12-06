@@ -46,26 +46,20 @@ jobs:
             "henrypp/memreduct|memreduct"
             "frknkrc44/HMA-OSS|HMA-OSS"  
             "localsend/localsend|localsend"   
-            "HTryone/-typora-patcher|typora-patcher"              
+            "HTryone/-typora-patcher|typora-patcher"
           )
 
           echo "正在获取各项目原作者发布时间..."
-          rm -f repo_list.txt repo_list_sorted.txt
-
+          rm -f repo_list.txt
           for item in "${repos[@]}"; do
             src=$(echo "$item" | cut -d'|' -f1)
             alias=$(echo "$item" | cut -d'|' -f2)
-
-            # 自动清洗 alias 前导连字符，防止生成以 '-' 开头的非法 tag
-            safe_alias=$(echo "$alias" | sed -E 's/^-+//')
-            [ -z "$safe_alias" ] && safe_alias="repo"
-
             # 获取发布时间
             pub_date=$(gh release view --repo "$src" --json publishedAt --jq .publishedAt 2>/dev/null || echo "1970-01-01T00:00:00Z")
-            echo "$pub_date|$src|$safe_alias" >> repo_list.txt
+            echo "$pub_date|$src|$alias" >> repo_list.txt
           done
 
-          # 核心修改：使用 -r 倒序排序（按时间从新到旧），确保最新的版本最先被处理并固定在顶部
+          # 使用 -r 倒序排序（按时间从新到旧），确保最新的版本最先被处理并固定在顶部
           sort -t'|' -k1,1 -r repo_list.txt -o repo_list_sorted.txt
           
           git config user.name "github-actions[bot]"
@@ -73,21 +67,16 @@ jobs:
 
           total_items=$(wc -l < repo_list_sorted.txt)
           current_index=0
-          has_error=0
 
           while IFS='|' read -r date src alias; do
             current_index=$((current_index + 1))
             echo "=========================================="
-            echo "正在处理 [$current_index/$total_items]: $alias ($src)"
+            echo "正在处理 [$current_index/$total_items]: $alias"
             
-            ORIGINAL_TAG=$(gh release view --repo "$src" --json tagName --jq .tagName 2>/dev/null || true)
-            if [ -z "$ORIGINAL_TAG" ] || [ "$ORIGINAL_TAG" == "null" ]; then
-              echo "跳过：无法获取 $src 的 Release Tag"
-              has_error=1
-              continue
-            fi
-
-            NEW_TAG="${alias}-${ORIGINAL_TAG}"
+            ORIGINAL_TAG=$(gh release view --repo "$src" --json tagName --jq .tagName)
+            # 兜底清理：移除别名开头可能误填的连字符，避免生成非法 Tag
+            SAFE_ALIAS="${alias#-}"
+            NEW_TAG="${SAFE_ALIAS}-${ORIGINAL_TAG}"
 
             if [ "$FORCE_SYNC" != "true" ]; then
               if gh release view "$NEW_TAG" > /dev/null 2>&1; then
@@ -97,7 +86,7 @@ jobs:
             fi
 
             # 清理旧版本
-            OLD_TAGS=$(gh release list --limit 100 --json tagName --jq ".[].tagName" | grep "^${alias}-" || true)
+            OLD_TAGS=$(gh release list --limit 100 --json tagName --jq ".[].tagName" | grep "^${SAFE_ALIAS}-" || true)
             for OLD_TAG in $OLD_TAGS; do
               gh release delete "$OLD_TAG" --yes --cleanup-tag 2>/dev/null || true
             done
@@ -106,73 +95,56 @@ jobs:
             # 时间穿越提交
             export GIT_AUTHOR_DATE="$date"
             export GIT_COMMITTER_DATE="$date"
-            git commit --allow-empty -m "Release $alias $ORIGINAL_TAG" || true
+            git commit --allow-empty -m "Release $alias $ORIGINAL_TAG"
             git pull --rebase origin main || true
-            git push origin main || true
+            git push origin main
             
             # 下载资源
             mkdir -p ./temp_assets && rm -rf ./temp_assets/*
             gh release download "$ORIGINAL_TAG" --repo "$src" --pattern "*" --dir ./temp_assets || echo "此版本无资源文件可供下载"
             
             # 获取标题和更新日志
-            RELEASE_JSON=$(gh release view "$ORIGINAL_TAG" --repo "$src" --json name,body 2>/dev/null || echo "{}")
+            RELEASE_JSON=$(gh release view "$ORIGINAL_TAG" --repo "$src" --json name,body)
             TITLE=$(echo "$RELEASE_JSON" | jq -r .name)
             [ -z "$TITLE" ] || [ "$TITLE" == "null" ] && TITLE="$ORIGINAL_TAG"
             
-            echo "$RELEASE_JSON" | jq -r '.body // ""' > upstream_body.txt
+            echo "$RELEASE_JSON" | jq -r .body > upstream_body.txt
             
             CLEAN_DATE=$(echo "$date" | tr 'T' ' ' | tr -d 'Z')
             SYNC_TIME=$(date '+%Y-%m-%d %H:%M:%S')
             
             # 生成 release_notes.md，并将更新日志放入折叠块中
-            cat <<EOF > release_notes.md
-**Upstream Release:** [🔗 $src@$ORIGINAL_TAG](https://github.com/$src/releases/tag/$ORIGINAL_TAG) | **Upstream Update:** $CLEAN_DATE | **Sync Date:** $SYNC_TIME
+            echo "**Upstream Release:** [🔗 $src@$ORIGINAL_TAG](https://github.com/$src/releases/tag/$ORIGINAL_TAG) | **Upstream Update:** $CLEAN_DATE | **Sync Date:** $SYNC_TIME" > release_notes.md
+            echo -e "\n---\n" >> release_notes.md
+            echo "<details>" >> release_notes.md
+            echo "<summary><b>点击展开 / 折叠原作者更新日志</b></summary>" >> release_notes.md
+            echo "" >> release_notes.md
+            cat upstream_body.txt >> release_notes.md
+            echo "" >> release_notes.md
+            echo "</details>" >> release_notes.md
 
----
-
-<details>
-<summary><b>点击展开 / 折叠原作者更新日志</b></summary>
-
-$(cat upstream_body.txt)
-
-</details>
-EOF
-
-            # 核心修改：由于现在是最新的排在最前面，所以当 current_index 为 1 时打上 latest 标签
+            # 由于是最新的排在最前面，当 current_index 为 1 时打上 latest 标签
             LATEST_FLAG="--latest=false"
             if [ "$current_index" -eq 1 ]; then
               LATEST_FLAG="--latest"
             fi
 
             # 资产附件检测：如果有文件则上传，没文件则仅创建 Release
-            ASSET_COUNT=$(ls -A ./temp_assets 2>/dev/null | wc -l)
+            ASSET_COUNT=$(ls -A ./temp_assets | wc -l)
             if [ "$ASSET_COUNT" -gt 0 ]; then
               echo "正在创建 Release 并上传 $ASSET_COUNT 个附件..."
-              if ! gh release create "$NEW_TAG" ./temp_assets/* \
+              gh release create "$NEW_TAG" ./temp_assets/* \
                 --title "[$alias] $TITLE" \
                 --notes-file release_notes.md \
-                $LATEST_FLAG; then
-                echo "错误：$alias 创建 Release 失败！"
-                has_error=1
-                continue
-              fi
+                $LATEST_FLAG
             else
               echo "未发现附件，仅创建 Release 页面..."
-              if ! gh release create "$NEW_TAG" \
+              gh release create "$NEW_TAG" \
                 --title "[$alias] $TITLE" \
                 --notes-file release_notes.md \
-                $LATEST_FLAG; then
-                echo "错误：$alias 创建 Release 失败！"
-                has_error=1
-                continue
-              fi
+                $LATEST_FLAG
             fi
             
             echo "$alias 同步完成！"
             sleep 2
           done < repo_list_sorted.txt
-
-          if [ "$has_error" -ne 0 ]; then
-            echo "同步流程中存在失败项，请检查上方日志。"
-            exit 1
-          fi
